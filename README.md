@@ -51,7 +51,7 @@ Es erscheint nur, was auf dem Mac installiert ist (`update-all --list`).
 | **Homebrew** | Formeln und Casks. Self-Updater-Casks (VS Code, Docker Desktop, iTerm2, JetBrains Toolbox …) nach Bundle-Version der App, Ausschluss- und Major-Sperrliste, laufende Apps sauber beenden und wieder starten, Quarantäne nur dort entfernen, wo Gatekeeper sonst nachfragen würde (z. B. bei CLI-Casks wie codex). Brewfile-Snapshot nach jedem Lauf. |
 | **TeX Live** | `tlmgr update --self --all` mit festgehaltenem Spiegel (CTAN verteilt jeden Aufruf neu). |
 | **Mac App Store** | `mas upgrade` mit Nachprüfung und Erkennung doppelt installierter Apps. |
-| **Microsoft Office** | Über die Homebrew-Casks; Microsoft AutoUpdate wird stillgelegt, wenn es nichts mehr zu tun hat. |
+| **Microsoft Office** | Über die Homebrew-Casks, nach Version der installierten App; laufende Office-Apps werden ausgelassen und gemeldet. Microsoft AutoUpdate wird stillgelegt, wenn es nichts mehr zu tun hat. |
 | **Node.js** | Globale npm/bun/pnpm/yarn-Pakete — nur, was veraltet ist; Major-Sprünge als Aktion. |
 | **Python, Rust, PHP, mise/asdf** | pipx, uv tools, rustup/cargo, Composer global, Runtime-Manager. |
 | **Cloud & Shell** | gcloud, helm, gh-Extensions, Oh My Zsh, zinit. |
@@ -155,7 +155,8 @@ Rückfragen lassen sich merken: `i` = immer, `x` = nie (landet in den prefs).
 |---|---|
 | `~/Library/Logs/update-all/runs/*.log` | ein Log je Lauf (die letzten 40), ohne Farbcodes |
 | `~/Library/Logs/update-all/history.tsv` | Kennzahlen je Lauf (`--history`) |
-| `~/Library/Logs/update-all/last/` | Zustand des letzten Laufs (`--review`, `--resume`) |
+| `~/Library/Logs/update-all/last/` | Zustand des letzten Laufs (`--review`) |
+| `~/Library/Logs/update-all/run-steps` | Abschnittsstände der echten Läufe (`--resume`, Restzeit) |
 | `~/.config/update-all/prefs` · `acks` | Einstellungen · als erledigt markierte Aktionen |
 | `~/.config/update-all/Brewfile` | Snapshot nach jedem Lauf (`brew bundle --file …` zum Wiederaufsetzen) |
 

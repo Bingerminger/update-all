@@ -264,7 +264,8 @@ suite_layout() {
   # Restzeit (ab 3.3.8): aus den Abschnittsdauern des letzten Laufs — hier ein untergeschobener
   # last/ mit je 300 s, damit die Schätzung sicher sichtbar ist (echte Dry-Run-Dauern sind 1–2 s)
   say "Restzeit: Status-Pane und Pane-Rand zeigen „noch ca. … min“ aus dem letzten Lauf"
-  teardown; mkdir -p "$UPDATE_ALL_LOGDIR/last"
+  # run-steps (ab 3.4.3) ginge vor und könnte aus einem früheren Testlauf stammen
+  teardown; mkdir -p "$UPDATE_ALL_LOGDIR/last"; rm -f "$UPDATE_ALL_LOGDIR/run-steps"
   print -r -- "mode=yes" > "$UPDATE_ALL_LOGDIR/last/state"
   print -rl -- $'mas\tMac App Store\tok\t300\t0\t0' $'php\tPHP\tok\t300\t0\t0' > "$UPDATE_ALL_LOGDIR/last/steps"
   t new-session -d -s qt -x 160 -y 44; sleep 0.3

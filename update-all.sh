@@ -55,6 +55,7 @@
 #   ~/Library/Logs/update-all/runs/*.log     Ein Log je Lauf
 #   ~/Library/Logs/update-all/history.tsv    Kennzahlen je Lauf (--history)
 #   ~/Library/Logs/update-all/last/          Zustand des letzten Laufs (--review)
+#   ~/Library/Logs/update-all/run-steps      Abschnittsstände der echten Läufe (--resume, Restzeit)
 #   ~/.config/update-all/acks                Als erledigt markierte Aktionen
 #   ~/.config/update-all/prefs               Gemerkte Antworten und Listen:
 #                                              texlive=always|never · notify=URL
@@ -115,7 +116,7 @@ zmodload zsh/datetime
 # Versionierung: MAJOR bei neuem Bedienkonzept (3 = tmux-TUI), MINOR bei neuen
 # Abschnitten/Schaltern, PATCH bei Fixes. Steht im Banner, im Status-Pane,
 # in history.tsv und hinter --version.
-VERSION="3.4.2"
+VERSION="3.4.3"
 
 # ── Guards ──────────────────────────────────────────────────────
 [[ $EUID -eq 0 ]] && { echo "❌  Nicht als root ausführen."; exit 1; }
@@ -208,7 +209,7 @@ fmt_age() {  # Sekunden → "vor 23 h" / "vor 3 d"
   else                        print -r -- "vor $((s/86400)) d"; fi
 }
 # eta_left [rundir] — geschätzte Restdauer in Sekunden aus den Abschnittsdauern des letzten
-# Laufs (prev-steps, beim Start aus last/ kopiert): offene Abschnitte voll, der laufende
+# Laufs (prev-steps, beim Start aus run-steps kopiert): offene Abschnitte voll, der laufende
 # abzüglich seiner bisherigen Zeit. Ohne Vergleichslauf: nichts. Grob — Homebrew schwankt
 # zwischen 30 s und über 3 min, je nach Paketzahl; reicht aber für „wann komme ich wieder“.
 eta_left() {
@@ -241,6 +242,26 @@ vercmp() {
     x=${a[i]:-0}; y=${b[i]:-0}
     (( x > y )) && return 1; (( x < y )) && return 2
   done
+  return 0
+}
+# app_vs_tap <kurzversion> <build> <tap> → aktuell | alt | unbekannt
+# Für Casks, deren App-Version brew nicht selbst vergleicht (siehe sec_brew). Tap-Versionen
+# tragen oft mehr Stellen als die Kurzversion der App: 16.118.26121439 zu 16.118. Dann
+# entscheidet der Build, aber nur, wenn er die Kurzversion fortsetzt — sonst zählt er anders
+# (Kurzversion 26.228.1122, Build 26228.1122.0003, Tap 26.228.1122.0003) und die App gilt als
+# aktuell.
+app_vs_tap() {
+  local s=$1 b=$2 t=$3 v=$1
+  [[ $t == [0-9]* && ( $s == [0-9]* || $b == [0-9]* ) ]] || { print -r -- unbekannt; return 0; }
+  # gleich, auch bei anderen Trennzeichen (Build 90.0.82050 = Tap 90.0-82050)
+  [[ $s == "$t" || ${b//[^0-9]/.} == "${t//[^0-9]/.}" ]] && { print -r -- aktuell; return 0; }
+  if [[ $s != [0-9]* ]]; then v=$b
+  elif [[ $t == "$s"[.,]* ]]; then
+    [[ $b == "$s"[.,]* ]] || { print -r -- aktuell; return 0; }
+    v=$b
+  fi
+  vercmp "$v" "$t"
+  if (( $? == 2 )); then print -r -- alt; else print -r -- aktuell; fi
   return 0
 }
 
@@ -287,16 +308,47 @@ build_registry() {
 }
 
 # ═════════════════════════════════════════════════════════════════
-# resume_ids [logdir] — Abschnitte für --resume, kommagetrennt. Nach einem Abbruch (abort_run
-# legt resume-steps ab) alles, was nicht ok wurde; sonst die fehlgeschlagenen des letzten
-# vollständigen Laufs. resume-steps gilt nur, wenn es neuer ist als last/steps.
+# run_steps_file [logdir] — Abschnittsstände der ECHTEN Läufe, Basis für --resume und Restzeit.
+# last/ taugt dafür nicht: auch --check und --dry-run schreiben es (--review soll sie zeigen
+# können). Bis 3.4.2 meldete --resume nach einem --check deshalb „Nichts nachzuholen“, obwohl
+# der Lauf davor fehlgeschlagen oder abgebrochen war. Ohne run-steps (erster Aufruf nach dem
+# Umstieg) gilt last/, sofern es von einem echten Lauf stammt.
+run_steps_file() {
+  local d=${1:-$LOGDIR}
+  if [[ -s $d/run-steps ]]; then print -r -- "$d/run-steps"
+  elif [[ -s $d/last/steps ]] && ! grep -qE '^mode=.*(check|dry-run)' "$d/last/state" 2>/dev/null; then
+    print -r -- "$d/last/steps"
+  fi
+  return 0
+}
+# steps_merge <ziel> <quelle> — Abschnittsstände der Quelle ins Ziel übernehmen, der Rest bleibt:
+# ein Teillauf (--only brew) sagt nichts über die anderen Abschnitte
+steps_merge() {
+  [[ -s $2 ]] || return 0
+  [[ -s $1 ]] || { cp "$2" "$1"; return 0; }
+  awk -F'\t' 'NR == FNR { neu[$1] = $0; id[++n] = $1; next }
+    ($1 in neu) { print neu[$1]; da[$1] = 1; next } { print }
+    END { for (i = 1; i <= n; i++) if (!(id[i] in da)) print neu[id[i]] }' "$2" "$1" > "$1.tmp" && mv -f "$1.tmp" "$1"
+  return 0
+}
+# resume_ids [logdir] — Abschnitte für --resume, kommagetrennt: nach einem Abbruch (abort_run
+# legt resume-steps ab) alles, was nicht ok wurde, dazu die fehlgeschlagenen aus run-steps, die
+# der abgebrochene Lauf nicht kannte. resume-steps gilt, solange es existiert — ein vollständiger
+# Lauf und --resume räumen es ab, ein Teillauf trägt seine Abschnitte darin nach.
 resume_ids() {
-  local d=${1:-$LOGDIR} f src="" line; local -a ids parts
-  if [[ -s $d/resume-steps && ( ! -e $d/last/steps || $d/resume-steps -nt $d/last/steps ) ]]; then
-    src=$d/resume-steps
-    while IFS= read -r line; do parts=("${(@s:	:)line}"); [[ ${parts[1]} == [a-z]## && ${parts[3]} != (ok|skip) ]] && ids+=(${parts[1]}); done < "$src"
-  elif [[ -s $d/last/steps ]]; then
-    while IFS= read -r line; do parts=("${(@s:	:)line}"); [[ ${parts[1]} == [a-z]## && ${parts[3]} == fail ]] && ids+=(${parts[1]}); done < "$d/last/steps"
+  local d=${1:-$LOGDIR} src line; local -a ids parts seen
+  if [[ -s $d/resume-steps ]]; then
+    while IFS= read -r line; do
+      parts=("${(@s:	:)line}"); [[ ${parts[1]} == [a-z]## ]] || continue
+      seen+=(${parts[1]}); [[ ${parts[3]} != (ok|skip) ]] && ids+=(${parts[1]})
+    done < "$d/resume-steps"
+  fi
+  src=$(run_steps_file "$d")
+  if [[ -n $src ]]; then
+    while IFS= read -r line; do
+      parts=("${(@s:	:)line}"); [[ ${parts[1]} == [a-z]## && ${parts[3]} == fail ]] || continue
+      (( ${seen[(Ie)${parts[1]}]} )) || ids+=(${parts[1]})
+    done < "$src"
   fi
   print -r -- "${(j:,:)ids}"
 }
@@ -634,9 +686,10 @@ scan_output() {
   fi
   # Deprecation-Hinweise — ohne zwei bekannte brew-Meldungen, bei denen nichts zu tun ist:
   #  • „hdiutil: WARNING: 'hdiutil attach …' is deprecated“: Homebrew selbst entpackt DMG-
-  #    Casks mit hdiutil, macOS 27 meldet das. Der Homebrew-Fix (#23414, diskutil image) kam
-  #    am 04.08.2026 und wurde am 05.08. zurückgenommen (#23444) — nichts, was wir ändern
-  #    können. Im Log bleibt die Zeile stehen; dazu ein grauer Hinweis.
+  #    Casks, macOS 27 meldet dabei hdiutil. Seit Homebrew 7.0.15 läuft das ab macOS 27.2 über
+  #    'diskutil image attach' (#24632); hdiutil bleibt der Rückfall und der Weg auf älteren
+  #    Systemen — nichts, was wir ändern können. Im Log bleibt die Zeile stehen; dazu ein
+  #    grauer Hinweis.
   #  • „==> N Deprecated or disabled package(s)“: brews Sammelzeile, deren Paketnamen erst
   #    in der Folgezeile stehen — die Aktion zeigte nur die Zahl. Der Apps-Radar meldet
   #    veraltete/deaktivierte Pakete ohnehin mit Namen.
@@ -786,7 +839,16 @@ casks_needing_sudo() {   # <cask…> → Namen auf stdout
   fi
 }
 
-# cask_app_versions <token…> → je Zeile "token<TAB>App-Name<TAB>installierte Version"
+APPROOT=/Applications   # der Selbsttest biegt es um
+# cask_app_versions <token…> → je Zeile, mit Tabs getrennt:
+#   token · App-Name · installierte Version · quit · Art · App-Name (pkg) · Build
+# Art: brew   = genau ein .app-Artefakt; nur dann vergleicht brew die Bundle-Version selbst
+#              (Cask#auto_updates_app?)
+#      self   = pkg-Cask o. ä. (Office, Teams): brew schweigt, das Skript vergleicht (app_vs_tap).
+#              Die App wird über den Namen des Casks gefunden (Feld 6) — getrennt von Feld 2,
+#              weil cask_quit_running dessen Apps per Signal beendet. Bei Word wäre das
+#              ungespeicherte Arbeit.
+#      manual = Installer zum Selberstarten; 'brew upgrade' lehnt ihn ab (Exit 1)
 # Zwei Dinge, die brews Ausgabe NICHT liefert:
 #   • die Version der installierten App (Bundle). Bei Self-Updater-Casks hinkt brews
 #     Caskroom-Eintrag ihr regelmäßig hinterher — genau daraus entstand bis 3.2.4 die
@@ -798,23 +860,42 @@ casks_needing_sudo() {   # <cask…> → Namen auf stdout
 cask_app_versions() {
   (( $# )) || return 0
   has jq || return 0
-  local json line tok app q ver; local -a f
+  local json line tok app q ver kind sapp build dir nm; local -a f
   json=$(capture_t 120 brew info --cask --json=v2 "$@" 2>/dev/null)
   # Ohne diese Angaben fällt die Major-Prüfung auf brews Caskroom-Eintrag zurück —
   # das ist die alte, zu strenge Basis, also nicht still durchgehen lassen
   capture_ok $? "brew info --cask (App-Versionen)" || return 0
   # Feld 4: 'quit' im uninstall-Block — bei solchen Casks beendet brew die laufende App
   # per AppleScript, was remote die Automation-Abfrage auf dem Mac-Schirm auslöst
-  for line in ${(f)"$(print -r -- "$json" | jq -r '.casks[] | [.token, ([.artifacts[]? | .app? // empty | .[]? | if type=="string" then . else (.target? // empty) end] | first // ""), (if [.artifacts[]? | .uninstall? // empty | .[]? | has("quit")] | any then "quit" else "" end)] | @tsv' 2>/dev/null)"}; do
-    f=("${(@s:	:)line}"); tok=${f[1]}; app=${f[2]}; q=${f[3]:-}
+  for line in ${(f)"$(print -r -- "$json" | jq -r '.casks[] | [.token, ([.artifacts[]? | .app? // empty | .[]? | if type=="string" then . else (.target? // empty) end] | first // ""), (if [.artifacts[]? | .uninstall? // empty | .[]? | has("quit")] | any then "quit" else "" end), (if [.artifacts[]? | .installer? // empty | .[]? | objects | has("manual")] | any then "manual" elif ([.artifacts[]? | select(has("app"))] | length) == 1 then "brew" else "self" end), ([.name[]?] | join("|"))] | @tsv' 2>/dev/null)"}; do
+    f=("${(@s:	:)line}"); tok=${f[1]}; app=${f[2]}; q=${f[3]:-}; kind=${f[4]:-brew}
     [[ -n $tok ]] || continue
-    if [[ -n $app && -d "/Applications/$app" ]]; then
-      ver=$(defaults read "/Applications/$app/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null)
+    sapp=""; ver=""; build=""; dir=""
+    if [[ -n $app && -d "$APPROOT/$app" ]]; then dir="$APPROOT/$app"
     else
-      app=""; ver=""
+      app=""
+      if [[ $tok == microsoft-auto-update ]]; then dir=${MSUPDATE%/Contents/*}   # liegt nicht in /Applications
+      elif [[ $kind != brew ]]; then
+        for nm in ${(s:|:)f[5]}; do [[ -d "$APPROOT/$nm.app" ]] && { sapp=$nm; dir="$APPROOT/$nm.app"; break; }; done
+      fi
     fi
-    print -r -- "$tok	${app:r}	$ver	$q"
+    if [[ -n $dir ]]; then
+      ver=$(defaults read "$dir/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null)
+      build=$(defaults read "$dir/Contents/Info.plist" CFBundleVersion 2>/dev/null)
+    fi
+    print -r -- "$tok	${app:r}	$ver	$q	$kind	$sapp	$build"
   done
+}
+# casks_landed <outdated-zeilen> — welche davon liegen jetzt in der neuen Version im Caskroom?
+# Für Teilerfolge: scheitert ein Cask, endet der ganze 'brew upgrade' mit Exit 1, die übrigen
+# sind trotzdem gehoben und brauchen Journal und Nacharbeiten. Direkt im Caskroom nachgesehen —
+# ein brew-Aufruf setzte vor tlmgr das sudo-Ticket zurück.
+casks_landed() {
+  local l
+  for l in ${(f)1}; do
+    [[ -d ${HOMEBREW_PREFIX:-/opt/homebrew}/Caskroom/${l%% *}/${l##* } ]] && print -r -- "${l%% *}"
+  done
+  return 0
 }
 
 # cask_unquarantine <token…> — Quarantäne-Attribut aus dem Caskroom nehmen.
@@ -878,6 +959,7 @@ cask_unquarantine() {
 # Füllt QUIT_SENT (jede App, die ein TERM bekommen hat — für den Neustart) und
 # QUIT_FAILED (Casks zum Aussortieren).
 typeset -ga QUIT_SENT QUIT_FAILED
+typeset -ga BREW_LEFT   # veraltet, aber ausgelassen (App lief) — brew outdated nennt sie nicht, post_check schon
 # Prozessmuster für pgrep/pkill -f (ERE): App-Namen sind keine Regex — ein Punkt oder
 # Plus im Namen ('logi-options+') würde sonst zum Quantor und fremde Prozesse treffen.
 app_pat() {
@@ -1032,6 +1114,9 @@ sec_brew() {
   #   lagging       Self-Updater-Casks, deren App wirklich hinterherhinkt (Homebrew
   #                 vergleicht dafür die Bundle-Version) → werden gehoben
   #   bookkeeping   App aktuell, nur brews Buchführung hinkt → nur mit -g
+  # Die Bundle-Version vergleicht brew nur bei Casks mit genau einem .app-Artefakt. pkg-Casks
+  # (Office, Teams) fehlen deshalb in 'lagging', auch wenn die App alt ist; die beurteilt das
+  # Skript unten selbst (app_vs_tap).
   local outdated greedy_v n; local -a classic_casks lagging all_greedy bookkeeping
   outdated=$(capture_t 300 brew outdated --verbose 2>/dev/null); capture_ok $? "brew outdated" || return 0
   (( CHECK_ONLY )) && [[ -n $outdated ]] && info "${DIM}(Stand des letzten 'brew update')${NC}"
@@ -1073,14 +1158,39 @@ sec_brew() {
   local mblk='geekbench*'
   grep -qs '^major_block=' "$CONFDIR/prefs" && mblk=$(grep -s '^major_block=' "$CONFDIR/prefs" | tail -1 | cut -d= -f2-)
   local -a self_safe self_skip cand; local pv pname pold pnew base e hit
-  typeset -A APPV APPN APPQ
+  typeset -A APPV APPN APPQ APPK APPP APPB   # Version · App · quit · Art · App (pkg) · Build
   local line; local -a mf
   # ein brew-info-Aufruf für alle Kandidaten (Self-Updater UND klassische Casks):
   # App-Name, installierte Version, 'quit'-Flag
   for line in ${(f)"$(cask_app_versions "${all_greedy[@]}" "${classic_casks[@]}")"}; do
     mf=("${(@s:	:)line}")
     APPN[${mf[1]}]=${mf[2]:-}; APPV[${mf[1]}]=${mf[3]:-}; APPQ[${mf[1]}]=${mf[4]:-}
+    APPK[${mf[1]}]=${mf[5]:-}; APPP[${mf[1]}]=${mf[6]:-}; APPB[${mf[1]}]=${mf[7]:-}
   done
+  # Was brew nicht beurteilen kann, selbst vergleichen. Bis 3.4.2 galten solche Casks pauschal
+  # als „App aktuell, nur Buchführung hinkt“: eine pkg-App lag so zwei Monate zurück, und weil
+  # Microsoft AutoUpdate stillgelegt ist, hätte auch sonst niemand Office aktualisiert.
+  local -a unknown manual manual_old
+  for pv in ${(f)greedy_v}; do
+    pname=${pv%% *}; (( ${bookkeeping[(Ie)$pname]} )) || continue
+    [[ ${APPK[$pname]:-brew} == brew ]] && continue
+    [[ ${APPK[$pname]} == manual ]] && manual+=("$pname")
+    case $(app_vs_tap "${APPV[$pname]}" "${APPB[$pname]}" "${pv##* }") in
+      alt)       if [[ ${APPK[$pname]} == manual ]]; then manual_old+=("$pname"); else lagging+=("$pname"); fi ;;
+      unbekannt) unknown+=("$pname") ;;
+    esac
+  done
+  bookkeeping=(${${${bookkeeping:|lagging}:|unknown}:|manual})
+  if (( ${#manual_old} )); then
+    warn "${#manual_old} App(s) veraltet, Installer nur von Hand: ${(j:, :)manual_old}"
+    action warn "$SECTION_NAME" "Veraltet, Installer nur von Hand: ${(j:, :)manual_old}" "" \
+      "brew hebt diese Casks nicht (installer manual). Die App über ihren eigenen Updater oder den Hersteller aktualisieren."
+  fi
+  if (( ${#unknown} )); then
+    info "Stand unbekannt: ${(j:, :)unknown} ${DIM}(App-Version nicht lesbar — nicht als aktuell gewertet)${NC}"
+    action info "$SECTION_NAME" "App-Stand unbekannt: ${(j:, :)unknown}" "" \
+      "brews Eintrag ist älter als der Tap, aber weder brew noch dieses Skript kann die installierte Version lesen. In der App oder im Werkzeug selbst nachsehen; -g hebt den Cask, sofern er keinen Hand-Installer hat."
+  fi
   # major_blocked <token> <alt> <neu> → 0, wenn der Sprung gesperrt ist (Major wechselt UND
   # der Cask steht auf der Sperrliste)
   major_blocked() {
@@ -1091,12 +1201,12 @@ sec_brew() {
   }
   # open_fix <token> → Fix-Befehl, der die App wirklich öffnet ('open -a google-chrome'
   # findet nichts: $pname ist der Cask-Token, nicht der App-Name)
-  open_fix() { [[ -n ${APPN[$1]} ]] && print -rn -- "open -a ${(qq)APPN[$1]}"; }
+  open_fix() { local a=${APPN[$1]:-${APPP[$1]}}; [[ -n $a ]] && print -rn -- "open -a ${(qq)a}"; }
   major_detail() {   # <token> <installiert> <tap>
     print -r -- "Installiert: $2 · Tap: $3. $1 steht auf der Sperrliste (major_block=$mblk in ${CONFDIR/#$HOME/~}/prefs): ein Major-Sprung kostet dort oft eine neue Lizenz oder ein Bezahl-Upgrade. Bewusst per Hand: brew upgrade --cask --greedy-auto-updates $1
 Dauerhaft freigeben: $1 aus major_block= entfernen."
   }
-  cand=("${lagging[@]}"); (( GREEDY )) && cand+=("${bookkeeping[@]}")
+  cand=("${lagging[@]}"); (( GREEDY )) && cand+=("${bookkeeping[@]}" ${unknown:|manual})
   for pv in ${(f)greedy_v}; do
     pname=${pv%% *}; (( ${cand[(Ie)$pname]} )) || continue
     pold=${${pv#* \(}%%\)*}; pnew=${pv##* }; hit=""
@@ -1110,6 +1220,21 @@ Dauerhaft freigeben: $1 aus major_block= entfernen."
       self_safe+=("$pname")
     fi
   done
+  # pkg-Apps (Word, Teams …) nicht unter einer laufenden App austauschen. brew beendet sie
+  # nicht (das quit im Cask gilt AutoUpdate), und ein Signal von uns kostete womöglich
+  # ungespeicherte Arbeit. Also auslassen und melden, der nächste Lauf holt es nach.
+  # Gilt auch für --check, damit die Vorschau nichts verspricht.
+  local -a run_skip
+  if (( ! DRY_RUN )); then
+    for pname in "${self_safe[@]}"; do
+      [[ -n ${APPP[$pname]} ]] && pgrep -qf "$(app_pat "${APPP[$pname]}")" 2>/dev/null || continue
+      run_skip+=("$pname")
+      warn "${APPP[$pname]} ist veraltet, läuft aber gerade — Update ausgelassen"
+      action warn "$SECTION_NAME" "${APPP[$pname]} schließen, dann aktualisieren" "brew upgrade --cask --greedy-auto-updates $pname" \
+        "Installiert: ${APPV[$pname]}. Die App lief während des Laufs und wurde absichtlich nicht beendet (ungespeicherte Arbeit). App schließen, dann den Befehl ausführen oder den nächsten Lauf abwarten."
+    done
+    self_safe=(${self_safe:|run_skip}); BREW_LEFT+=("${run_skip[@]}")
+  fi
   # Ohne -g bleiben Buchführungs-Fälle liegen (die App ist aktuell, nur brews Caskroom-
   # Eintrag hinkt) — dort wird nichts gehoben, also gibt es auch nichts zu sperren. Bis
   # 3.3.4 prüfte eine zweite Schleife sie trotzdem und warnte: daher kam „sonos 17 → 90“
@@ -1153,7 +1278,9 @@ Dauerhaft freigeben: $1 aus major_block= entfernen."
     # Nur noch übersprungene Self-Updater übrig? Dann ist nicht „alles aktuell", und was
     # wir dafür beendet haben (langsam zugegangen), muss trotzdem wieder starten.
     cask_restart_quit
-    if (( ${#QUIT_FAILED} )); then info "Nichts mehr zu heben — übersprungen: ${(j:, :)QUIT_FAILED}"
+    local -a left_out; left_out=("${QUIT_FAILED[@]}" "${run_skip[@]}")
+    if (( ${#left_out} )); then info "Nichts mehr zu heben — übersprungen: ${(j:, :)left_out}"
+    elif (( ${#unknown} + ${#manual_old} )); then ok "Kein Upgrade nötig ${DIM}(soweit prüfbar, siehe oben)${NC}"
     else ok "Alle Formulae & Casks aktuell — kein Upgrade nötig"; fi
     return 0
   fi
@@ -1178,7 +1305,10 @@ Dauerhaft freigeben: $1 aus major_block= entfernen."
       (( rc == 0 && ! CHECK_ONLY && ! DRY_RUN )) && { brew_journal "$outdated" except; done_names+=(${(f)"$(print -r -- "$outdated" | awk '{print $1}')"}); }
     elif [[ $step == self ]] && (( ${#self_safe} )); then   # geprüfte Self-Updater-Casks, namentlich
       run brew upgrade --cask --greedy-auto-updates "${self_safe[@]}" || grc=$?
-      (( grc == 0 && ! CHECK_ONLY && ! DRY_RUN )) && { brew_journal "$self_v" only "${self_safe[@]}"; done_names+=("${self_safe[@]}"); }
+      if (( ! CHECK_ONLY && ! DRY_RUN )); then
+        local -a landed; landed=("${self_safe[@]}"); (( grc )) && landed=(${(f)"$(casks_landed "$self_v")"})
+        (( ${#landed} )) && { brew_journal "$self_v" only "${landed[@]}"; done_names+=("${landed[@]}"); }
+      fi
     fi
   done
   (( ${#done_names} )) && brew_post_upgrade "${done_names[@]}"
@@ -2060,7 +2190,7 @@ abort_run() {   # <exit-code> <meldung>
   local rc=$1 msg=$2
   trap - INT TERM HUP; stop_measure; cleanup_askpass
   # Für --resume: Abschnittsstände aufheben (last/ schreibt nur ein vollständiger Lauf)
-  [[ -s "$RUNDIR/steps" ]] && (( ! CHECK_ONLY && ! DRY_RUN )) && cp "$RUNDIR/steps" "$LOGDIR/resume-steps" 2>/dev/null
+  (( ! CHECK_ONLY && ! DRY_RUN )) && steps_merge "$LOGDIR/resume-steps" "$RUNDIR/steps" 2>/dev/null
   echo "\n  ${RED}${BOLD}✗ $msg${NC}"
   (( ! CHECK_ONLY && ! DRY_RUN )) && echo "  ${DIM}Nachholen, was nicht fertig wurde: $SELF --resume${NC}"
   st phase done; st end $EPOCHSECONDS; st aborted 1; st_flush; mark_final
@@ -2111,7 +2241,7 @@ post_check() {
   if (( ${SEC_ORDER[(Ie)brew]} )); then
     out=$(capture_t 120 brew outdated --quiet 2>/dev/null); rc=$?
     (( rc == 142 )) && { info "Nachkontrolle: brew outdated überschritt das Zeitlimit — Stand unbekannt"; return 0; }
-    left+=(${(f)out}); asked+=(brew)
+    left+=(${(f)out} "${BREW_LEFT[@]}"); asked+=(brew)
   fi
   if (( ${SEC_ORDER[(Ie)mas]} )) && has mas; then
     out=$(capture_t 60 mas outdated 2>/dev/null); rc=$?
@@ -2132,10 +2262,14 @@ runner() {
   [[ -d $RUNDIR ]] || RUNDIR=$(mktemp -d "${TMPDIR:-/tmp}/update-all.XXXXXX")
   mkdir -p "$RUNDIR/out" "$LOGDIR/runs" "$CONFDIR"
   : > "$RUNDIR/actions"
-  # Vergleichslauf für die Restzeit (eta_left): Abschnittsdauern des letzten Laufs — nicht von
-  # einem --check (installiert nichts, seine Dauern wären viel zu kurz)
-  [[ -s "$LOGDIR/last/steps" ]] && ! grep -q '^mode=.*check' "$LOGDIR/last/state" 2>/dev/null \
-    && cp "$LOGDIR/last/steps" "$RUNDIR/prev-steps" 2>/dev/null
+  # Vergleichslauf für die Restzeit (eta_left): Abschnittsdauern der echten Läufe — nicht von
+  # --check oder --dry-run (installieren nichts, ihre Dauern wären viel zu kurz). Beim Umstieg
+  # auf run-steps den Stand aus last/ sichern, bevor dieser Lauf last/ überschreibt.
+  local base_steps; base_steps=$(run_steps_file)
+  if [[ -n $base_steps ]]; then
+    cp "$base_steps" "$RUNDIR/prev-steps" 2>/dev/null
+    [[ $base_steps == "$LOGDIR/run-steps" ]] || cp "$base_steps" "$LOGDIR/run-steps" 2>/dev/null
+  fi
   setup_path
   # Nur ein Runner: --check/--dry-run dürfen immer (sie ändern nichts)
   local other
@@ -2283,8 +2417,16 @@ runner() {
   rm -rf "$LOGDIR/last"; mkdir -p "$LOGDIR/last"
   cp -R "$RUNDIR/." "$LOGDIR/last/" 2>/dev/null; cp "$runlog" "$LOGDIR/last/run.log" 2>/dev/null
   rotate_logs "$LOGDIR/runs" 40
-  # Abbruch-Notiz für --resume erledigt: ein vollständiger Lauf oder der Resume-Lauf selbst
-  if (( ! CHECK_ONLY && ! DRY_RUN )) && { [[ -z $ONLY && -z $SKIP ]] || (( RESUME )); }; then rm -f "$LOGDIR/resume-steps"; fi
+  # Basis für --resume und Restzeit: ein vollständiger Lauf ersetzt sie, ein Teillauf trägt nur
+  # seine Abschnitte nach. Die Abbruch-Notiz erledigt ein vollständiger Lauf oder --resume selbst.
+  if (( ! CHECK_ONLY && ! DRY_RUN )); then
+    if [[ -z $ONLY && -z $SKIP ]]; then cp "$RUNDIR/steps" "$LOGDIR/run-steps" 2>/dev/null; rm -f "$LOGDIR/resume-steps"
+    else
+      steps_merge "$LOGDIR/run-steps" "$RUNDIR/steps"
+      if (( RESUME )); then rm -f "$LOGDIR/resume-steps"
+      elif [[ -s "$LOGDIR/resume-steps" ]]; then steps_merge "$LOGDIR/resume-steps" "$RUNDIR/steps"; fi
+    fi
+  fi
 
   # Benachrichtigung: lokal via Mitteilungszentrale, unterwegs via ntfy
   local note title first
@@ -2864,6 +3006,69 @@ Software Update found the following new or updated software:
   [[ $(resume_ids "$rl_") == brew ]] || { echo "  ✗ resume_ids (letzter Lauf): $(resume_ids "$rl_")"; failed=1; }
   sleep 1; print -rl -- $'macos\tmacOS\tok\t5\t0\t0' $'brew\tHomebrew\trunning\t0\t0\t0' $'node\tNode\tpending\t0\t0\t0' $'apps\tRadar\tskip\t0\t0\t0' > "$rl_/resume-steps"
   [[ $(resume_ids "$rl_") == brew,node ]] || { echo "  ✗ resume_ids (Abbruch): $(resume_ids "$rl_")"; failed=1; }
+  # … ein --check danach schreibt nur last/ und darf beides nicht verdecken (bis 3.4.2: „Nichts
+  # nachzuholen“) — und sein last/ ist ohne run-steps keine Basis
+  mv "$rl_/last/steps" "$rl_/run-steps"; print -r -- "mode=check — nur Anzeige" > "$rl_/last/state"
+  sleep 1; print -rl -- $'php\tPHP\tfail\t0\t1\t0' > "$rl_/last/steps"
+  [[ $(resume_ids "$rl_") == brew,node ]] || { echo "  ✗ resume_ids (Abbruch, dann --check): $(resume_ids "$rl_")"; failed=1; }
+  # Teillauf: trägt nur seine Abschnitte nach, der Rest bleibt offen
+  print -rl -- $'brew\tHomebrew\tok\t9\t0\t0' $'rust\tRust\tfail\t3\t1\t0' > "$rl_/teil"
+  steps_merge "$rl_/resume-steps" "$rl_/teil"; steps_merge "$rl_/run-steps" "$rl_/teil"
+  [[ $(resume_ids "$rl_") == node,rust && $(grep -c . "$rl_/run-steps") == 4 ]] || { echo "  ✗ steps_merge (Teillauf): $(resume_ids "$rl_")"; failed=1; }
+  rm -f "$rl_/resume-steps" "$rl_/run-steps"
+  [[ -z $(resume_ids "$rl_") ]] || { echo "  ✗ resume_ids nimmt last/ eines --check als Basis: $(resume_ids "$rl_")"; failed=1; }
+  # app_vs_tap: Kurzversion, Build und Tap (kurz|build|tap|erwartet)
+  local av_; local -a af_
+  for av_ in "16.114|16.114.26102720|16.118.26121439|alt" "16.118|16.118.26110000|16.118.26121439|alt" \
+             "16.118|16.118.26121439|16.118.26121439|aktuell" "26.228.1122|26228.1122.0003|26.228.1122.0003|aktuell" \
+             "26261.303.5165.1465|26261.303.5165.1465|26334.2006.5488.1498|alt" "17.2.5|90.0.82050|90.0-82050|aktuell" \
+             "2.0|5|1.9|aktuell" "||3.1|unbekannt"; do
+    af_=("${(@s:|:)av_}")
+    [[ $(app_vs_tap "${af_[1]}" "${af_[2]}" "${af_[3]}") == ${af_[4]} ]] || { echo "  ✗ app_vs_tap $av_: $(app_vs_tap "${af_[1]}" "${af_[2]}" "${af_[3]}")"; failed=1; }
+  done
+  # sec_brew mit simuliertem brew: eine alte pkg-App wird gehoben statt als „aktuell“ gemeldet,
+  # ohne lesbare App heißt es „unbekannt“, ein Hand-Installer landet nie in 'brew upgrade'
+  if has jq; then
+    local fb_="$RUNDIR/fb" sb_ sg_ fa_; mkdir -p "$fb_/conf"
+    for fa_ in "Alt Pkg|1.114.1" "Neu Pkg|26.2.5" "Hand Alt|3.1"; do
+      mkdir -p "$fb_/apps/${fa_%%|*}.app/Contents"
+      print -r -- "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>${fa_#*|}</string></dict></plist>" > "$fb_/apps/${fa_%%|*}.app/Contents/Info.plist"
+    done
+    print -rl -- "alt-pkg (1.114.1) != 1.118.2" "neu-pkg (26.1.0) != 26.2.5.0003" "ohne-app (1.0) != 2.0" \
+      "hand-inst (3.0) != 3.2" "hand-alt (3.0) != 3.2" "norm-app (5.0) != 6.0" > "$fb_/greedy"
+    print -r -- '{"casks":[
+{"token":"alt-pkg","name":["Alt Pkg"],"artifacts":[{"uninstall":[{"quit":"x.y"}]},{"pkg":["a.pkg"]}]},
+{"token":"neu-pkg","name":["Neu Pkg"],"artifacts":[{"pkg":["a.pkg"]}]},
+{"token":"ohne-app","name":["Ohne App"],"artifacts":[{"pkg":["a.pkg"]}]},
+{"token":"hand-inst","name":["Hand Inst"],"artifacts":[{"installer":[{"manual":"I.app"}]}]},
+{"token":"hand-alt","name":["Hand Alt"],"artifacts":[{"installer":[{"manual":"I.app"}]}]},
+{"token":"norm-app","name":["Norm"],"artifacts":[{"app":["Norm.app"]}]}]}' > "$fb_/info.json"
+    print -rl -- '#!/bin/sh' 'case "$*" in' "  *--greedy-auto-updates*) cat '$fb_/greedy' ;;" "  info*) cat '$fb_/info.json' ;;" 'esac' > "$fb_/brew"; chmod +x "$fb_/brew"
+    sb_=$(path=("$fb_" $path); rehash; APPROOT="$fb_/apps"; CONFDIR="$fb_/conf"; CHECK_ONLY=1; GREEDY=0; sec_brew 2>&1)
+    sg_=$(path=("$fb_" $path); rehash; APPROOT="$fb_/apps"; CONFDIR="$fb_/conf"; CHECK_ONLY=1; GREEDY=1; sec_brew 2>&1)
+    [[ $sb_ == *"1 Self-Updater-App(s) hinken hinterher"*": alt-pkg"$'\n'* && $sb_ == *"Stand unbekannt: ohne-app, hand-inst "* \
+       && $sb_ == *"veraltet, Installer nur von Hand: hand-alt"$'\n'* && $sb_ == *"2 App(s) aktuell"*"(neu-pkg, norm-app "* ]] \
+      || { echo "  ✗ sec_brew: pkg-Casks falsch beurteilt"; print -r -- "$sb_"; failed=1; }
+    sg_=$(print -r -- "$sg_" | grep -F 'brew upgrade --cask')
+    [[ $sg_ == *alt-pkg* && $sg_ == *neu-pkg* && $sg_ == *ohne-app* && $sg_ == *norm-app* && $sg_ != *hand-* ]] \
+      || { echo "  ✗ sec_brew -g: $sg_"; failed=1; }
+    # Läuft die pkg-App, wird sie ausgelassen und nie beendet; läuft sie nicht, gehoben. brew,
+    # pgrep und pkill sind ersetzt — auf dem System passiert nichts.
+    sb_=$(path=("$fb_" $path); rehash; APPROOT="$fb_/apps"; CONFDIR="$fb_/conf"; HOMEBREW_PREFIX="$fb_"; CHECK_ONLY=0; GREEDY=0
+      pgrep() { return 0; }; pkill() { echo "PKILL $*"; }; sec_brew 2>&1)
+    [[ $sb_ == *"Alt Pkg ist veraltet, läuft aber gerade"* && $sb_ == *"übersprungen: alt-pkg"* && $sb_ != *"brew upgrade"* && $sb_ != *PKILL* ]] \
+      || { echo "  ✗ sec_brew: laufende pkg-App nicht ausgelassen"; print -r -- "$sb_"; failed=1; }
+    # … und die Nachkontrolle nennt sie, obwohl 'brew outdated' schweigt
+    sb_=$(path=("$fb_" $path); rehash; CHECK_ONLY=0; SEC_ORDER=(brew); BREW_LEFT=(alt-pkg); post_check 2>&1)
+    [[ $sb_ == *"noch offen — alt-pkg"* ]] || { echo "  ✗ post_check verschweigt ausgelassene Casks: $sb_"; failed=1; }
+    sb_=$(path=("$fb_" $path); rehash; APPROOT="$fb_/apps"; CONFDIR="$fb_/conf"; HOMEBREW_PREFIX="$fb_"; CHECK_ONLY=0; GREEDY=0
+      pgrep() { return 1; }; pkill() { echo "PKILL $*"; }; sec_brew 2>&1)
+    [[ $sb_ == *"brew upgrade --cask --greedy-auto-updates alt-pkg"* && $sb_ != *"läuft aber"* && $sb_ != *PKILL* ]] \
+      || { echo "  ✗ sec_brew: geschlossene pkg-App nicht gehoben"; print -r -- "$sb_"; failed=1; }
+  fi
+  # casks_landed: nach einem Teilerfolg nur, was in der neuen Version im Caskroom liegt
+  mkdir -p "$RUNDIR/hbl/Caskroom/a/2.0" "$RUNDIR/hbl/Caskroom/b/1.0"
+  [[ $(HOMEBREW_PREFIX="$RUNDIR/hbl"; casks_landed $'a (1.0) != 2.0\nb (1.0) != 2.0') == a ]] || { echo "  ✗ casks_landed"; failed=1; }
   # Netz-Wiederholung: erst „Could not resolve host“, dann Erfolg → kein Fehler; ohne Netzmuster kein zweiter Versuch
   local e0_=$ERRORS nm_="$RUNDIR/netmark" rd0_=$RETRY_DELAY; RETRY_DELAY=0
   run sh -c "if [ -f '$nm_' ]; then echo zweiter Versuch ok; else touch '$nm_'; echo 'curl: (6) Could not resolve host: example.invalid'; exit 6; fi" >/dev/null

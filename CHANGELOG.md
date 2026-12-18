@@ -4,6 +4,21 @@ Versionierung: **MAJOR** bei neuem Bedienkonzept (3 = tmux-TUI), **MINOR** bei n
 Abschnitten oder Schaltern, **PATCH** bei Fehlerbehebungen. Die Nummer steht im Banner, im
 Status-Pane, in `history.tsv` und hinter `--version`.
 
+## 3.4.3 — 2026-12-18
+
+- **pkg-Casks mit eigenem Updater (Microsoft Office, Teams …) werden wieder aktualisiert.**
+  Homebrew vergleicht die App-Version nur bei Casks mit genau einer `.app`; alle anderen meldete
+  der Lauf als „App aktuell, nur Buchführung hinkt“, auch wenn sie Monate zurücklagen. Jetzt
+  vergleicht das Skript selbst. Was sich nicht lesen lässt, heißt „Stand unbekannt“.
+- Läuft eine solche App gerade, wird sie ausgelassen und gemeldet — nie beendet
+  (ungespeicherte Arbeit).
+- **`--resume`** findet offene Abschnitte auch nach einem `--check`, `--dry-run` oder Teillauf.
+  Bisher hieß es dann „Nichts nachzuholen“. Auch die Restzeit stammt nur noch aus echten Läufen.
+- Casks mit Hand-Installer (`installer manual`) landen nicht mehr in `brew upgrade`; mit `-g`
+  ließen sie den ganzen Schritt scheitern. Scheitert beim Heben der Self-Updater ein einzelner
+  Cask, bekommen die erfolgreich gehobenen trotzdem Journal und Nacharbeiten.
+- Geprüft mit macOS 27.3 und Homebrew 7.0.21.
+
 ## 3.4.2 — 2026-11-15
 
 - Beispiele für Entwickler-Macs in README, `prefs.example` und Kommentaren: JetBrains-IDEs

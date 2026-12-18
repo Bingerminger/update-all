@@ -71,8 +71,9 @@ TUI-Suiten laufen lassen. Neue Fälle dort ergänzen statt Wegwerf-Skripte zu sc
   Befehlszeilen aus Fremdtext werden mit `shq()` gequotet.
 - **Konfiguration:** `$CONFDIR` (`~/.config/update-all`, für Tests `UPDATE_ALL_CONFDIR`): `prefs`,
   `acks`, `run.lock`, `Brewfile`. Logs: `$LOGDIR` (`~/Library/Logs/update-all`, für Tests
-  `UPDATE_ALL_LOGDIR`): `runs/*.log` (max. 40), `history.tsv`, `last/`. Alle Einstellungen:
-  `prefs.example`.
+  `UPDATE_ALL_LOGDIR`): `runs/*.log` (max. 40), `history.tsv`, `last/` (auch von `--check` und
+  `--dry-run`, für `--review`), `run-steps` und `resume-steps` (nur echte Läufe: Basis für
+  `--resume` und Restzeit). Alle Einstellungen: `prefs.example`.
 - **Exit-Codes:** 0 ok · 1 Schritt fehlgeschlagen · 2 abgebrochen (Netz, Akku, ^C, Lock belegt).
 
 ## Fachliche Leitplanken
@@ -85,6 +86,10 @@ TUI-Suiten laufen lassen. Neue Fälle dort ergänzen statt Wegwerf-Skripte zu sc
   `sec_brew` setzt `HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS=1` und entscheidet selbst
   (`outdated` / `lagging` / `bookkeeping` nur mit `-g`). Verglichen wird die **Bundle-Version der
   App**, nicht brews Caskroom-Eintrag. Ausschlussliste `cask_exclude`, Major-Sperrliste `major_block`.
+  **brew vergleicht nur Casks mit genau einem `.app`-Artefakt** (`Cask#auto_updates_app?`) und
+  schweigt bei pkg-Casks (Office, Teams) — die beurteilt `app_vs_tap`. Nie „aktuell“ melden, was
+  niemand verglichen hat. Läuft eine pkg-App, wird sie ausgelassen, nicht beendet.
+  `installer manual`-Casks lehnt `brew upgrade` mit Exit 1 ab — nie übergeben.
 - **Parallels** nie per brew heben (der Cask-Postflight entfernt den Launch-Daemon). Die Daemon-Plist
   kommt und geht mit der App — ihr Fehlen ist kein Defekt; geprüft wird die Funktion (`prlctl`).
 - **Remote ohne Dialog:** `cask_unquarantine` (nur, was Gatekeeper wirklich ablehnt; notarisierte Apps
